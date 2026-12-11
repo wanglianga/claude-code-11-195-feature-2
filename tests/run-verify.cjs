@@ -382,12 +382,174 @@ async function signOffAndReopen(browser) {
   await context.close();
 }
 
+// —— 浅涂检查：4 倍 CPU 降速下的冷开/连续调节/换圈/跨版/参考缺失/原图保真 ——
+function percentile(values, p) {
+  const sorted = values.slice().sort((a, b) => a - b);
+  return sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * p) - 1)];
+}
+
+async function setSlider(page, value) {
+  await page.evaluate((v) => {
+    const el = document.getElementById('ink-level');
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(el, String(v));
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  }, value);
+}
+
+async function inkReview(browser) {
+  console.log('\n===== 浅涂检查：860×680 / 4 倍 CPU 降速验收 =====');
+  const context = await browser.newContext({ viewport: VIEWPORT });
+  const page = await context.newPage();
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('Emulation.setCPUThrottlingRate', { rate: 4 });
+
+  // 轮一：冷开只查一圈（默认 A/r1/q1 的 A 圈），正确指标与画面须在 1s 内可操作。
+  const navStart = performance.now();
+  await page.goto(BASE, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(
+    () => {
+      const score = document.getElementById('ink-score');
+      const canvas = document.getElementById('ink-enhanced');
+      return score && parseFloat(score.textContent) > 0 && canvas && canvas.width > 0;
+    },
+    { timeout: 5000 },
+  );
+  await page.waitForFunction(() => window.__INK_LEDGER__.previewFrames >= 1);
+  const coldMs = performance.now() - navStart;
+  const coldLedger = await page.evaluate(() => window.__INK_LEDGER__);
+  const coldScores = await page.evaluate(() =>
+    [0, 1, 2, 3].map((i) => parseFloat(document.querySelector(`#ink-circle-${i} em`).textContent)),
+  );
+  console.log(`  冷开可操作 ${coldMs.toFixed(0)} ms；四圈指标`, coldScores.map((v) => v.toFixed(1)).join(', '));
+  console.log('  冷开台账:', JSON.stringify(coldLedger));
+  check('冷开正确指标与画面 1s 内可操作', coldMs <= 1000, `${coldMs.toFixed(0)} ms`);
+  check('冷开指标：B 位浅涂约 90，其余空白位 <40', coldScores[1] > 60 && coldScores[1] < 120 && coldScores.filter((_, i) => i !== 1).every((v) => v < 40), coldScores.join(','));
+  check('冷开只重读一行源像素 24640', coldLedger.coldOpenSourcePixels === 24640 && coldLedger.totalSourcePixels === 24640 && coldLedger.sourceReadCount === 1);
+  check('冷开保留四个圈的纸色测量', coldLedger.paperToneRetained === 4 && coldLedger.paperToneTotal === 4);
+
+  // 轮二：同一圈连续调亮度 30 次。滑条只改显示，指标、源像素计数、纸色测量都不动。
+  await page.click('#ink-circle-1'); // 切到浅涂 B 圈
+  await page.waitForFunction(() => document.getElementById('ink-circle-1').classList.contains('ink-circle-active'));
+  const scoreBefore = await page.textContent('#ink-score');
+  const pixelBefore = await page.evaluate(() =>
+    Array.from(document.getElementById('ink-enhanced').getContext('2d').getImageData(230, 22, 1, 1).data),
+  );
+  const frameCount0 = await page.evaluate(() => window.__INK_LEDGER__.frameTimes.length);
+  for (let i = 0; i < 30; i += 1) {
+    await setSlider(page, 40 + Math.floor((i * 130) / 29));
+    await page.waitForFunction((n) => window.__INK_LEDGER__.previewFrames >= n, frameCount0 + i + 1, { timeout: 1500 }).catch(() => undefined);
+  }
+  await page.waitForTimeout(80);
+  const frameTimes = await page.evaluate(() => window.__INK_LEDGER__.frameTimes);
+  const sliderIntervals = frameTimes.slice(frameCount0).map((t, i, arr) => (i === 0 ? 0 : t - arr[i - 1])).slice(1);
+  const p95 = percentile(sliderIntervals, 0.95);
+  const scoreAfter = await page.textContent('#ink-score');
+  const pixelAfter = await page.evaluate(() =>
+    Array.from(document.getElementById('ink-enhanced').getContext('2d').getImageData(230, 22, 1, 1).data),
+  );
+  const sliderLedger = await page.evaluate(() => window.__INK_LEDGER__);
+  console.log(`  30 次调亮度：刷新间隔 p95 ${p95.toFixed(1)} ms，最大 ${Math.max(...sliderIntervals).toFixed(1)} ms；指标 ${scoreBefore} → ${scoreAfter}`);
+  check('连续调节有效画面刷新 p95 ≤140ms', p95 <= 140, `${p95.toFixed(1)} ms`);
+  check('相同指标下调亮度画面确实改变', pixelBefore.some((v, i) => v !== pixelAfter[i]), `${pixelBefore.join(',')} vs ${pixelAfter.join(',')}`);
+  check('滑条不改原图量出的指标', scoreBefore === scoreAfter, scoreAfter);
+  check('调亮度不重读源像素', sliderLedger.totalSourcePixels === 24640 && sliderLedger.continuousSourcePixels === 0, String(sliderLedger.totalSourcePixels));
+  check('调亮度不增减纸色测量', sliderLedger.paperToneRetained === 4 && sliderLedger.paperToneTotal === 4, String(sliderLedger.paperToneRetained));
+
+  // 轮三：转查相邻四圈，每次须在 250ms 内正确呈现本圈指标与加亮。
+  const switchMs = [];
+  for (const i of [2, 3, 0, 1]) {
+    const t0 = performance.now();
+    await page.click(`#ink-circle-${i}`);
+    await page.waitForFunction(
+      (i) => {
+        if (!document.querySelector(`#ink-circle-${i}`).classList.contains('ink-circle-active')) return false;
+        const main = parseFloat(document.getElementById('ink-score')?.textContent ?? '');
+        const mini = parseFloat(document.querySelector(`#ink-circle-${i} em`)?.textContent ?? '');
+        return Number.isFinite(main) && Number.isFinite(mini) && Math.abs(main - mini) < 0.05;
+      },
+      i,
+      { timeout: 1000 },
+    );
+    switchMs.push(performance.now() - t0);
+  }
+  console.log('  相邻四圈切换耗时(ms):', switchMs.map((v) => v.toFixed(0)).join(', '));
+  check('换圈 250ms 内正确呈现', switchMs.every((v) => v <= 250), switchMs.map((v) => v.toFixed(0)).join(','));
+  const ledgerAfterCircles = await page.evaluate(() => window.__INK_LEDGER__);
+  check('同题换圈不重读源像素、不新增纸色测量', ledgerAfterCircles.totalSourcePixels === 24640 && ledgerAfterCircles.paperToneRetained === 4);
+
+  // 轮四：切到同号另一版 A/r1 → A/r2，跨版指标应有明显差异，并新增一行源像素与四个纸色测量。
+  const tRev = performance.now();
+  await page.click('#ink-revision');
+  await page.waitForFunction(() => document.getElementById('ink-panel')?.dataset.inkReady === 'A/r2/q1', { timeout: 3000 });
+  const revMs = performance.now() - tRev;
+  await page.click('#ink-circle-1');
+  await page.waitForFunction(() => document.getElementById('ink-circle-1').classList.contains('ink-circle-active'));
+  const r2Score = parseFloat(await page.textContent('#ink-score'));
+  const revLedger = await page.evaluate(() => window.__INK_LEDGER__);
+  console.log(`  跨版切换 ${revMs.toFixed(0)} ms；A/r2 q1 B 圈指标 ${r2Score.toFixed(1)}（r1 同圈浅涂 ${scoreAfter}）`);
+  check('跨版切换 250ms 内呈现', revMs <= 250, `${revMs.toFixed(0)} ms`);
+  check('跨版同号指标存在明显差异（r2 为深涂 >150）', r2Score > 150, String(r2Score));
+  check('跨版重读一行新源像素（累计 49280）', revLedger.totalSourcePixels === 49280 && revLedger.continuousSourcePixels === 24640);
+  check('跨版新增四个纸色测量（保留 8 个）', revLedger.paperToneRetained === 8 && revLedger.paperToneTotal === 8);
+
+  // 参考缺失：两版末圈 q16 不生成指标、禁止保存，且不新增纸色测量。
+  await page.selectOption('#card', 'A');
+  await page.selectOption('#question', '16');
+  await page.waitForSelector('[data-testid="ink-missing"]', { timeout: 3000 });
+  const missing = await page.evaluate(() => ({
+    warn: !!document.querySelector('[data-testid="ink-missing"]'),
+    saveDisabled: document.getElementById('ink-save').disabled,
+    sliderDisabled: document.getElementById('ink-level').disabled,
+  }));
+  const missingLedger = await page.evaluate(() => window.__INK_LEDGER__);
+  console.log('  q16 参考缺失:', JSON.stringify(missing), '纸色测量保留', missingLedger.paperToneRetained);
+  check('末圈参考缺失只可看原图、无指标且禁存', missing.warn && missing.saveDisabled && missing.sliderDisabled);
+  check('参考缺失不产生纸色测量', missingLedger.paperToneRetained === 8);
+
+  // 原图保真：左半原图与条带离屏重拼逐像素一致，检查动作没有改写样本原图。
+  await page.selectOption('#question', '1');
+  await page.waitForFunction(() => document.getElementById('ink-panel')?.dataset.inkReady === 'A/r2/q1');
+  const fidelity = await page.evaluate(async () => {
+    const res = await fetch('./scans/A-r2-strip0.png');
+    const bm = await createImageBitmap(await res.blob());
+    const off = document.createElement('canvas');
+    off.width = 560;
+    off.height = 44;
+    off.getContext('2d').drawImage(bm, 0, 0);
+    const ref = off.getContext('2d').getImageData(0, 0, 560, 44).data;
+    const shown = document.getElementById('ink-original').getContext('2d').getImageData(0, 0, 560, 44).data;
+    let mismatch = 0;
+    for (let i = 0; i < ref.length; i += 4) {
+      if (ref[i] !== shown[i] || ref[i + 1] !== shown[i + 1] || ref[i + 2] !== shown[i + 2]) mismatch += 1;
+    }
+    return mismatch;
+  });
+  check('左半原图与条带重拼逐像素一致（原图未被改写）', fidelity === 0, `${fidelity} 个差异像素`);
+
+  // 证据保存：钉住圈号、纸质版本与当下指标。
+  await page.selectOption('#revision', 'r1');
+  await page.waitForFunction(() => document.getElementById('ink-panel')?.dataset.inkReady === 'A/r1/q1');
+  await page.click('#ink-circle-1');
+  await page.waitForFunction(() => document.getElementById('ink-circle-1').classList.contains('ink-circle-active'));
+  const savedScore = parseFloat(await page.textContent('#ink-score'));
+  await page.click('#ink-save');
+  const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('answer-sheet-desk:ink-evidence:v1') || '[]'));
+  console.log('  浅涂证据:', JSON.stringify(stored[0]));
+  check(
+    '证据记录圈号/纸质版本/指标',
+    stored.length === 1 && stored[0].card === 'A' && stored[0].revision === 'r1' && stored[0].question === 1 && stored[0].option === 1 && Math.abs(stored[0].score - savedScore) < 1e-9,
+  );
+  await context.close();
+}
+
 (async () => {
   const executablePath = findChrome();
   console.log(`Chromium：${executablePath}`);
   console.log(`限速：${THROUGHPUT / 1024} KiB/s，RTT ${LATENCY} ms，视口 ${VIEWPORT.width}×${VIEWPORT.height}`);
   const browser = await chromium.launch({ executablePath, args: ['--no-sandbox'] });
   try {
+    await inkReview(browser);
     await roundOne(browser);
     await roundTwo(browser);
     await pixelAudit(browser);

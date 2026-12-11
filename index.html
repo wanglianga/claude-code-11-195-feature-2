@@ -7,6 +7,20 @@
   </head>
   <body>
     <div id="root"></div>
+    <script>
+      // 冷开抢跑：在 JS 包下载/求值之前就发起默认纸面（A/r1 第 0 带）的请求，
+      // stripStore 随后复用这个 Response，不会重复下载。存在历史签认时冷开不落在默认纸面，不抢跑。
+      try {
+        var signoffs = localStorage.getItem('answer-sheet-desk:signoffs:v1') || '[]';
+        if (signoffs.length <= 2) {
+          window.__EARLY_FETCH__ = {
+            'A-r1-strip0': fetch('./scans/A-r1-strip0.png'),
+          };
+        }
+      } catch (err) {
+        window.__EARLY_FETCH__ = null;
+      }
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

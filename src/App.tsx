@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { PaperCanvas } from './components/PaperCanvas';
+import { InkCheck } from './components/InkCheck';
 import {
   CARDS,
   DOUBT_KIND_LABEL,
@@ -25,14 +26,15 @@ interface DeskSelection {
   card: CardId;
   revision: RevisionId;
   question: number;
+  option: number; // 浅涂检查当前涂圈 0=A..3=D
 }
 
 function initialSelection(): DeskSelection {
   const saved = loadSignOffs().slice(-1)[0];
   if (saved && CARDS.some((c) => c.id === saved.card) && revisionsOf(saved.card as CardId).some((r) => r.id === saved.revision)) {
-    return { card: saved.card as CardId, revision: saved.revision as RevisionId, question: saved.question };
+    return { card: saved.card as CardId, revision: saved.revision as RevisionId, question: saved.question, option: 0 };
   }
-  return { card: 'A', revision: 'r1', question: 1 };
+  return { card: 'A', revision: 'r1', question: 1, option: 0 };
 }
 
 export function App() {
@@ -61,13 +63,14 @@ export function App() {
         next.revision = revisionsOf(next.card)[0].id;
       }
       next.question = Math.min(QUESTION_COUNT, Math.max(1, next.question));
+      next.option = Math.min(3, Math.max(0, next.option));
       return next;
     });
     setVerdict('');
   }
 
   function openSignOff(s: SignOff): void {
-    update({ card: s.card as CardId, revision: s.revision as RevisionId, question: s.question });
+    update({ card: s.card as CardId, revision: s.revision as RevisionId, question: s.question, option: 0 });
   }
 
   function handleSave(): void {
@@ -158,6 +161,21 @@ export function App() {
           </ul>
         )}
       </section>
+
+      {ready &&
+        paper.view &&
+        paper.view.target.card === selection.card &&
+        paper.view.target.revision === selection.revision &&
+        paper.view.target.question === selection.question && (
+          <InkCheck
+            view={paper.view}
+            card={selection.card}
+            revision={selection.revision}
+            question={selection.question}
+            option={selection.option}
+            onNavigate={update}
+          />
+        )}
 
       <section className="panel decision" aria-label="改判">
         <label>

@@ -67,8 +67,22 @@ export function isStripCached(card: string, revision: string, band: number): boo
   return memory.has(stripKey(card, revision, band));
 }
 
+interface EarlyFetchWindow {
+  __EARLY_FETCH__?: Record<string, Promise<Response>> | null;
+}
+
+function takeEarlyResponse(key: string): Promise<Response> | undefined {
+  if (typeof window === 'undefined') return undefined;
+  const bag = (window as unknown as EarlyFetchWindow).__EARLY_FETCH__;
+  if (!bag || !bag[key]) return undefined;
+  const pending = bag[key];
+  delete bag[key]; // Response 只能消费一次，取走后任何后续路径都走常规缓存/网络
+  return pending;
+}
+
 async function loadFromNetwork(key: string): Promise<LoadedStrip> {
-  const res = await fetch(stripUrl(key));
+  const early = takeEarlyResponse(key);
+  const res = early ? await early : await fetch(stripUrl(key));
   if (!res.ok) throw new Error(`扫描带 ${key} 下载失败：HTTP ${res.status}`);
   const blob = await res.blob();
   const bitmap = await createImageBitmap(blob);
